@@ -1,64 +1,56 @@
-// Just enough service worker to open without a connection.
+// A service worker whose only job is to remove itself.
 //
-// Deliberately tiny. It caches the shell - the page, its script, its
-// stylesheet - and nothing else. Photos are NOT its business: they
-// live in IndexedDB, which survives on its own and does not need a
-// cache layer in front of it.
+// Deployed to the SITE ROOT as /sw.js. It is not part of any app.
 //
-// Network-first, falling back to cache. A stale-while-revalidate
-// strategy would be faster but would let an old app.js keep running
-// after a fix has shipped, and this is a page people open once a week.
+// Why it has to exist: the Records capture PWA used to live at the
+// root and registered a worker at "/" scope. That worker is still
+// installed in every browser that ever opened the page, it controls
+// "/" and it is network-first-with-cache-fallback - so once the root
+// became the VoidStash landing page, those visitors would keep being
+// served the OLD cached capture shell instead, with no way to tell
+// why. Deleting the file is not enough either: a browser that cannot
+// fetch the worker during an update check does not reliably treat that
+// as "unregister me".
+//
+// So the path keeps answering, with this. On activation it drops every
+// cache it can see, unregisters itself, and reloads the pages it
+// controls, which then load the real root page from the network with
+// nothing in front of them. After that this worker is gone and the
+// root is plain static files again.
+//
+// The capture PWA's own worker is unaffected: it now registers from
+// /capture/sw.js and is scoped to /capture/, which this never touches.
+//
+// Safe to delete once nobody is running a browser profile that saw the
+// old site - but it costs a few hundred bytes, so there is no hurry.
 
-const CACHE = "records-shell-v4";
-const SHELL = [
-  "./",
-  "./index.html",
-  "./privacy.html",
-  "./terms.html",
-  "./app.js",
-  "./style.css",
-  "./lib/auth.js",
-  "./lib/drive.js",
-  "./lib/normalize.js",
-  "./lib/queue.js",
-  "./manifest.webmanifest",
-];
-
-self.addEventListener("install", (event) => {
-  event.waitUntil(
-    caches
-      .open(CACHE)
-      // Individually, not addAll: addAll rejects the whole install if
-      // any single file 404s, which turns one typo into an app that
-      // silently never caches anything.
-      .then((cache) => Promise.all(SHELL.map((url) => cache.add(url).catch(() => {}))))
-      .then(() => self.skipWaiting()),
-  );
+self.addEventListener("install", () => {
+  // No waiting. The point is to replace the old worker immediately.
+  self.skipWaiting();
 });
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches
-      .keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
-      .then(() => self.clients.claim()),
+    (async () => {
+      try {
+        const names = await caches.keys();
+        await Promise.all(names.map((n) => caches.delete(n)));
+      } catch {
+        // A failed cache clear must not stop the unregister below -
+        // that is the part that actually frees the page.
+      }
+      await self.registration.unregister();
+      // Reload whatever this worker was controlling, so the visitor
+      // sees the real page now rather than on some later visit.
+      const clients = await self.clients.matchAll({ type: "window" });
+      for (const client of clients) {
+        if ("navigate" in client) client.navigate(client.url);
+      }
+    })(),
   );
 });
 
-self.addEventListener("fetch", (event) => {
-  const { request } = event;
-  // Only our own shell. Drive uploads and the Google sign-in script
-  // must never be touched by a cache - serving a stale token endpoint
-  // or a cached API response would be actively harmful.
-  if (request.method !== "GET" || new URL(request.url).origin !== self.location.origin) return;
-
-  event.respondWith(
-    fetch(request)
-      .then((response) => {
-        const copy = response.clone();
-        caches.open(CACHE).then((cache) => cache.put(request, copy));
-        return response;
-      })
-      .catch(() => caches.match(request).then((hit) => hit || caches.match("./index.html"))),
-  );
-});
+// Pass everything straight through while it is still alive. No cache
+// lookups: a worker that is about to delete its caches must not serve
+// anything out of them in the meantime.
+self.addEventListener("fetch", () => {});
